@@ -5,6 +5,7 @@ from django.urls import reverse
 from django.contrib.auth.models import User, Group
 from django.test import override_settings
 
+from vince.dbrouter import request_cfg
 from vinny.models import (
     VinceCommContact,
     VinceCommEmail,
@@ -86,10 +87,13 @@ class ModifyEmailNotificationsIDORTest(TestCase):
         profile.pending = False
         profile.save()
 
-        self.client.force_login(
-            self.attacker,
-            backend="django.contrib.auth.backends.ModelBackend",
-        )
+        with patch.object(request_cfg, "cfg", "vincecomm", create=True):
+            self.client.force_login(
+                self.attacker,
+                backend="django.contrib.auth.backends.ModelBackend",
+            )
+
+
         
         #self.client.login(username=self.attacker.username, password=self.password)
 
@@ -129,7 +133,9 @@ class ModifyEmailNotificationsIDORTest(TestCase):
         response = self.client.post(url, follow=False)
 
         # View redirects to vinny:admin on success
-        self.assertIn(response.status_code, [302, 303])
+        self.assertRedirects(
+            response, reverse("vinny:admin", args=[self.vendor_a.id]), fetch_redirect_response=False
+        )
 
         own_vendor_email.refresh_from_db()
         self.assertEqual(own_vendor_email.email_function, "EMAIL")
