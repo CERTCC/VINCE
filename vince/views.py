@@ -5475,7 +5475,11 @@ class UpdateCaseView(LoginRequiredMixin, TokenMixin, UserPassesTestMixin, generi
             old_status_str = case.get_status_display()
             old_status = case.status
             new_status = int(self.request.POST.get("new_status", old_status))
+            # Recorded on the CaseAction only when the status really changes, so a
+            # comment-only post is not mistaken for a status change.
+            changed_status = None
             if new_status != case.status:
+                changed_status = new_status
                 case.status = new_status
                 case.save()
                 new_status_str = case.get_status_display()
@@ -5505,6 +5509,7 @@ class UpdateCaseView(LoginRequiredMixin, TokenMixin, UserPassesTestMixin, generi
                 comment=comment,
                 title=title,
                 action_type=CaseAction.lookup("VinceTrack"),
+                new_status=changed_status,
             )
             ca.save()
             return HttpResponseRedirect(case.get_absolute_url())

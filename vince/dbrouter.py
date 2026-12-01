@@ -60,31 +60,40 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
 
+def _set_request_db(request):
+    """Pick the database for this request's non-app models (sessions, auth, ...)."""
+    if "comm" in request.path:
+        request_cfg.cfg = "vincecomm"
+    elif 'vuls' in request.path:
+        request_cfg.cfg = "vincepub"
+    elif hasattr(request_cfg, 'cfg'):
+        del request_cfg.cfg
+
+
 class DatabaseRouterMiddleware:
+    """Sets request_cfg.cfg (used by BigVinceRouter) for the duration of ONE request.
+
+    It is set at the START of the request, before any later middleware can read
+    the session (TimezoneMiddleware reads request.session in its __call__,
+    before any process_view hook runs), and always cleared when the request
+    ends. This used to be done in process_view / process_response; but Django
+    never calls process_response on middleware that defines its own __call__,
+    so the value leaked into the worker's NEXT request, and that request's
+    first session read went to the previous request's database. On Comm, one
+    burst of /vuls/ requests made every session read look in vincepub ("not
+    found"): the login loop of 2026-11-24.
+    """
 
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
-        response = self.get_response(request)
-
-        return response
-
-    def process_view(self, request, view_func, args, kwargs):
-
-        if "comm" in request.path:
-            request_cfg.cfg = "vincecomm"
-        elif 'vuls' in request.path:
-            request_cfg.cfg = "vincepub"
-        else:
+        _set_request_db(request)
+        try:
+            return self.get_response(request)
+        finally:
             if hasattr(request_cfg, 'cfg'):
                 del request_cfg.cfg
-
-    def process_response(self, request, response):
-        if hasattr(request_cfg, 'cfg'):
-            del request_cfg.cfg
-
-        return response
 
 
 class SessionCookieLifecycleMiddleware:

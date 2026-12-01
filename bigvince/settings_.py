@@ -54,7 +54,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ROOT_DIR = environ.Path(__file__) - 3
 
 # any change that requires database migrations is a minor release
-VERSION = "3.0.52"
+VERSION = "4.0.5"
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/2.1/howto/deployment/checklist/
@@ -373,6 +373,9 @@ WSGI_APPLICATION = "bigvince.wsgi.application"
 # set to 5 days 60*24*5*60
 SESSION_EXPIRE_AT_BROWSER_CLOSE = False
 SESSION_COOKIE_AGE = 432000
+# Login loop: DB session backend that re-checks a 'session not found'
+# result before treating the user as logged out. See vince/resilient_session.py.
+SESSION_ENGINE = "vince.resilient_session"
 
 
 def get_secret(secret_arn):

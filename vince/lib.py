@@ -2042,6 +2042,7 @@ def create_bounce_ticket(headers, bounce_info):
     # weed out the bounces for inactive users
     dead_users = []
     for email in email_to:
+        user = None
         try:
             user = User.objects.using("vincecomm").filter(username=email).first()
         except:
@@ -2050,10 +2051,6 @@ def create_bounce_ticket(headers, bounce_info):
             if user.is_active == False:
                 logger.debug(f"Ignoring {email} as this user is inactive")
                 dead_users.append(email)
-            elif bounce_type == "Transient":
-                va = VendorAction(user=user, title="A transient bounce message was received for {user}")
-                if VINCE_IGNORE_TRANSIENT_BOUNCES:
-                    create_bounce_record(email, bounce_type, subject)
 
     if dead_users:
         email_to = list(set(email_to) - set(dead_users))
@@ -2061,6 +2058,14 @@ def create_bounce_ticket(headers, bounce_info):
         if not email_to:
             logger.debug("No valid bounced recipients. Found all recipients are inactive")
             return
+
+    # when configured to ignore transient bounces, record them (visible in the
+    # Bounce Manager) but do not create or update a ticket
+    if bounce_type == "Transient" and VINCE_IGNORE_TRANSIENT_BOUNCES:
+        logger.debug(f"Recording transient bounce for {email_to_str} without a ticket")
+        for email in email_to:
+            create_bounce_record(email, bounce_type, subject)
+        return
 
     # weed out the bounces for users with prexisting open bounce tickets
     preexisting_bounce_users = []
