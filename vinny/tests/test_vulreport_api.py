@@ -68,6 +68,7 @@ class _MockCaseRequest:
 
 class CommVulReportAPIViewTests(TestCase):
     databases = {"default", "vincecomm"}
+
     def setUp(self):
         self.factory = APIRequestFactory()
         self.view = CommVulReportAPIView.as_view()
@@ -78,13 +79,74 @@ class CommVulReportAPIViewTests(TestCase):
         )
         self.url = "/vince/comm/api/vulreport/"
         self.csaf_payload = {
+            "$schema": "https://docs.oasis-open.org/csaf/csaf/v2.1/schema/csaf.json",
             "document": {
+                "category": "csaf_vulnerability_report",
+                "csaf_version": "2.1",
+                "distribution": {"tlp": {"label": "AMBER"}},
                 "publisher": {
+                    "category": "discoverer",
                     "name": "Alice",
                     "issuing_authority": "Org",
                     "namespace": "mailto:alice@example.com",
                 },
                 "acknowledgments": [{"name": "Alice"}],
+                "title": "Example vulnerability report",
+                "tracking": {
+                    "current_release_date": "2026-01-01T00:00:00Z",
+                    "id": "VULN-VRF-TEST-01",
+                    "initial_release_date": "2026-01-01T00:00:00Z",
+                    "revision_history": [
+                        {
+                            "date": "2026-01-01T00:00:00Z",
+                            "number": "1.0.0",
+                            "summary": "Initial report",
+                        }
+                    ],
+                    "status": "draft",
+                    "version": "1.0.0",
+                },
+                "involvement": {
+                    "entities": [
+                        {
+                            "category": "discoverer",
+                            "entity_id": "EID-Discoverer",
+                            "name": "Alice",
+                        },
+                        {
+                            "category": "vendor",
+                            "entity_id": "EID-VendorA",
+                            "name": "Vendor A",
+                        },
+                        {
+                            "category": "public",
+                            "entity_id": "EID-Public",
+                            "name": "Public",
+                        },
+                    ],
+                    "actions": [
+                        {
+                            "acting_entity_refs": ["EID-Discoverer"],
+                            "action_id": "ACT-VendorContact",
+                            "category": "notification",
+                            "date": "2026-01-01T00:00:00Z",
+                            "dl_vuln_ids": ["VULN-VRF-TEST-01"],
+                            "receiving_entity_refs": ["EID-VendorA"],
+                            "status": "attempted",
+                            "summary": "Reached out to vendor",
+                        },
+                        {
+                            "acting_entity_refs": ["EID-Discoverer"],
+                            "action_id": "ACT-PublicDisclosure",
+                            "category": "notification",
+                            "date": "2026-02-01T00:00:00Z",
+                            "dl_vuln_ids": ["VULN-VRF-TEST-01"],
+                            "receiving_entity_refs": ["EID-Public"],
+                            "status": "planned",
+                            "summary": "Public disclosure timeline",
+                        },
+                    ],
+                },
             },
             "product_tree": {
                 "branches": [
@@ -95,7 +157,16 @@ class CommVulReportAPIViewTests(TestCase):
                             {
                                 "category": "product_name",
                                 "name": "Product A",
-                                "branches": [{"category": "product_version", "name": "1.2.3"}],
+                                "branches": [
+                                    {
+                                        "category": "product_version",
+                                        "name": "1.2.3",
+                                        "product": {
+                                            "name": "Vendor A Product A 1.2.3",
+                                            "product_id": "CSAFPID-ProductA-1.2.3",
+                                        },
+                                    }
+                                ],
                             }
                         ],
                     },
@@ -106,7 +177,16 @@ class CommVulReportAPIViewTests(TestCase):
                             {
                                 "category": "product_name",
                                 "name": "Product B",
-                                "branches": [{"category": "product_version", "name": "2.0.0"}],
+                                "branches": [
+                                    {
+                                        "category": "product_version",
+                                        "name": "2.0.0",
+                                        "product": {
+                                            "name": "Vendor B Product B 2.0.0",
+                                            "product_id": "CSAFPID-ProductB-2.0.0",
+                                        },
+                                    }
+                                ],
                             }
                         ],
                     },
@@ -114,22 +194,21 @@ class CommVulReportAPIViewTests(TestCase):
             },
             "vulnerabilities": [
                 {
+                    "dl_vuln_id": "VULN-VRF-TEST-01",
+                    "ids": [{"system_name": "CERT/CC", "text": "VULN-VRF-TEST-01"}],
                     "title": "Fallback title",
                     "notes": [
-                        {"category": "description", "text": "Description from note"},
+                        {
+                            "category": "summary",
+                            "title": "Vulnerability Summary",
+                            "text": "Description from note",
+                        },
                         {"title": "Vulnerability Discovery Method", "text": "Discovery text"},
                     ],
+                    "product_status": {"known_affected": ["CSAFPID-ProductA-1.2.3"]},
                     "threats": [
                         {"category": "impact", "details": "Impact details"},
                         {"category": "exploit_status", "details": "Exploit details"},
-                    ],
-                    "involvements": [
-                        {
-                            "status": "contact_attempted",
-                            "summary": "Reached out to vendor",
-                            "date": "2026-01-01T00:00:00Z",
-                        },
-                        {"status": "open", "party": "discoverer", "summary": "Public disclosure timeline"},
                     ],
                     "references": [
                         {"summary": "Publicly known reference", "url": "https://example.com/public"},
@@ -217,15 +296,41 @@ class CommVulReportAPIViewTests(TestCase):
         self.assertEqual(submitted_payload["metadata"]["csaf"], self.csaf_payload)
         self.assertTrue(submitted_payload["metadata"]["ai_ml_system"])
 
-    def test_application_json_csaf_involvements_order_independent(self):
+    def test_application_json_csaf_involvement_actions_order_independent(self):
         mocks = self._patched_success_dependencies()
 
         payload = json.loads(json.dumps(self.csaf_payload))
-        payload["vulnerabilities"][0]["involvements"] = [
-            {"status": "not_contacted", "summary": "I have not attempted to contact any vendors"},
-            {"status": "open", "party": "vendor", "summary": "Vendor internal review"},
-            {"status": "contact_attempted", "summary": "Reached out later", "date": "2026-02-01T00:00:00Z"},
-            {"status": "open", "party": "discoverer", "summary": "Discoverer disclosure plan"},
+        payload["document"]["involvement"]["actions"] = [
+            {
+                "acting_entity_refs": ["EID-Discoverer"],
+                "action_id": "ACT-DeferredContact",
+                "category": "notification",
+                "date": "2026-01-15T00:00:00Z",
+                "dl_vuln_ids": ["VULN-VRF-TEST-01"],
+                "receiving_entity_refs": ["EID-VendorA"],
+                "status": "deferred",
+                "summary": "I have not attempted to contact any vendors",
+            },
+            {
+                "acting_entity_refs": ["EID-Discoverer"],
+                "action_id": "ACT-PublicDisclosure",
+                "category": "notification",
+                "date": "2026-03-01T00:00:00Z",
+                "dl_vuln_ids": ["VULN-VRF-TEST-01"],
+                "receiving_entity_refs": ["EID-Public"],
+                "status": "planned",
+                "summary": "Discoverer disclosure plan",
+            },
+            {
+                "acting_entity_refs": ["EID-Discoverer"],
+                "action_id": "ACT-VendorContact",
+                "category": "notification",
+                "date": "2026-02-01T00:00:00Z",
+                "dl_vuln_ids": ["VULN-VRF-TEST-01"],
+                "receiving_entity_refs": ["EID-VendorA"],
+                "status": "attempted",
+                "summary": "Reached out later",
+            },
         ]
 
         request = self.factory.post(self.url, data=payload, format="json")
@@ -248,8 +353,16 @@ class CommVulReportAPIViewTests(TestCase):
 
     def test_contact_attempted_without_date_returns_400(self):
         payload = json.loads(json.dumps(self.csaf_payload))
-        payload["vulnerabilities"][0]["involvements"] = [
-            {"status": "contact_attempted", "summary": "Reached out to vendor"},
+        payload["document"]["involvement"]["actions"] = [
+            {
+                "acting_entity_refs": ["EID-Discoverer"],
+                "action_id": "ACT-VendorContact",
+                "category": "notification",
+                "dl_vuln_ids": ["VULN-VRF-TEST-01"],
+                "receiving_entity_refs": ["EID-VendorA"],
+                "status": "attempted",
+                "summary": "Reached out to vendor",
+            },
         ]
         request = self.factory.post(self.url, data=payload, format="json")
         force_authenticate(request, user=self.user)
@@ -260,7 +373,7 @@ class CommVulReportAPIViewTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(
             body["errors"]["csaf"][0],
-            "first_contact date is required when involvement status is contact_attempted.",
+            "document.involvement.actions[0].date is required and must be a non-empty string.",
         )
 
     def test_multipart_csaf_with_file_success(self):
@@ -296,7 +409,7 @@ class CommVulReportAPIViewTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("csaf", payload["errors"])
 
-    def test_csaf_missing_product_tree_categories_returns_400(self):
+    def test_csaf_missing_product_id_returns_400(self):
         invalid_payload = {
             **self.csaf_payload,
             "product_tree": {"branches": [{"category": "vendor", "name": "Vendor A"}]},
@@ -308,10 +421,33 @@ class CommVulReportAPIViewTests(TestCase):
         payload = json.loads(response.content)
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(
-            payload["errors"]["csaf"][0],
-            "At least one value for vendor, product_name, and product_version is required.",
-        )
+        self.assertIn("product_tree must define at least one product_id.", payload["errors"]["csaf"])
+
+    def test_csaf_involvement_unknown_dl_vuln_id_returns_400(self):
+        payload = json.loads(json.dumps(self.csaf_payload))
+        payload["document"]["involvement"]["actions"][0]["dl_vuln_ids"] = ["VULN-UNKNOWN"]
+
+        request = self.factory.post(self.url, data=payload, format="json")
+        force_authenticate(request, user=self.user)
+
+        response = self.view(request)
+        body = json.loads(response.content)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(any("unknown dl_vuln_id" in error for error in body["errors"]["csaf"]))
+
+    def test_csaf_involvement_unknown_entity_returns_400(self):
+        payload = json.loads(json.dumps(self.csaf_payload))
+        payload["document"]["involvement"]["actions"][0]["receiving_entity_refs"] = ["EID-Unknown"]
+
+        request = self.factory.post(self.url, data=payload, format="json")
+        force_authenticate(request, user=self.user)
+
+        response = self.view(request)
+        body = json.loads(response.content)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(any("unknown entity or entity group" in error for error in body["errors"]["csaf"]))
 
     def test_legacy_form_submission_still_works(self):
         self._patched_success_dependencies()

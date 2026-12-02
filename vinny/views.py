@@ -4637,6 +4637,9 @@ class PendingUserPermission(BasePermission):
 
 
 class CommVulReportAPIView(generics.GenericAPIView):
+    CSAF_21_SCHEMA = "https://docs.oasis-open.org/csaf/csaf/v2.1/schema/csaf.json"
+    PROFILE_9_CATEGORY = "csaf_vulnerability_report"
+
     throttle_classes = [UserRateThrottle]
     parser_classes = [JSONParser, FormParser, MultiPartParser]
 
@@ -4670,12 +4673,236 @@ class CommVulReportAPIView(generics.GenericAPIView):
         return "True" if bool(value) else "False"
 
     @staticmethod
+    def _normalize_csaf_payload(payload):
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
+            raise ValidationError({"csaf": ["The CSAF payload must be a JSON object."]})
+        # Detach the authoritative document from mutable request objects and
+        # ensure it can be persisted as JSON without changing its content.
+        return json.loads(json.dumps(payload))
+
+    @staticmethod
     def _append_unique(values, value):
         if not isinstance(value, str):
             return
         normalized = value.strip()
         if normalized and normalized not in values:
             values.append(normalized)
+
+    @staticmethod
+    def _is_nonempty_string(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    @classmethod
+    def _collect_product_ids(cls, csaf):
+        product_ids = set()
+        product_tree = csaf.get("product_tree", {}) if isinstance(csaf, dict) else {}
+
+        def _walk_branches(branches):
+            if not isinstance(branches, list):
+                return
+            for branch in branches:
+                if not isinstance(branch, dict):
+                    continue
+                product = branch.get("product")
+                if isinstance(product, dict) and cls._is_nonempty_string(product.get("product_id")):
+                    product_ids.add(product["product_id"])
+                _walk_branches(branch.get("branches"))
+
+        _walk_branches(product_tree.get("branches"))
+        for product in product_tree.get("full_product_names", []):
+            if isinstance(product, dict) and cls._is_nonempty_string(product.get("product_id")):
+                product_ids.add(product["product_id"])
+        for path in product_tree.get("product_paths", []):
+            product = path.get("full_product_name") if isinstance(path, dict) else None
+            if isinstance(product, dict) and cls._is_nonempty_string(product.get("product_id")):
+                product_ids.add(product["product_id"])
+        return product_ids
+
+    @classmethod
+    def _validate_profile_9(cls, csaf):
+        """Validate Profile 9 rules needed before the lossy legacy projection.
+
+        This complements, rather than replaces, validation against the official
+        CSAF 2.1 JSON Schema.
+        """
+        errors = []
+        if not isinstance(csaf, dict):
+            raise ValidationError({"csaf": ["The CSAF payload must be a JSON object."]})
+
+        def _required_string(value, path):
+            if not cls._is_nonempty_string(value):
+                errors.append(f"{path} is required and must be a non-empty string.")
+
+        if csaf.get("$schema") != cls.CSAF_21_SCHEMA:
+            errors.append(f"$schema must be {cls.CSAF_21_SCHEMA}.")
+
+        document = csaf.get("document")
+        if not isinstance(document, dict):
+            errors.append("document is required and must be an object.")
+            document = {}
+        if document.get("csaf_version") != "2.1":
+            errors.append("document.csaf_version must be 2.1.")
+        if document.get("category") != cls.PROFILE_9_CATEGORY:
+            errors.append(f"document.category must be {cls.PROFILE_9_CATEGORY}.")
+
+        _required_string(cls._get_nested_value(document, ["distribution", "tlp", "label"]),
+                         "document.distribution.tlp.label")
+        _required_string(cls._get_nested_value(document, ["publisher", "category"]),
+                         "document.publisher.category")
+        _required_string(cls._get_nested_value(document, ["publisher", "name"]),
+                         "document.publisher.name")
+        _required_string(cls._get_nested_value(document, ["publisher", "namespace"]),
+                         "document.publisher.namespace")
+        _required_string(document.get("title"), "document.title")
+
+        tracking = document.get("tracking") if isinstance(document.get("tracking"), dict) else {}
+        for key in ("current_release_date", "id", "initial_release_date", "status", "version"):
+            _required_string(tracking.get(key), f"document.tracking.{key}")
+        revision_history = tracking.get("revision_history")
+        if not isinstance(revision_history, list) or not revision_history:
+            errors.append("document.tracking.revision_history must contain at least one revision.")
+        else:
+            for index, revision in enumerate(revision_history):
+                if not isinstance(revision, dict):
+                    errors.append(f"document.tracking.revision_history[{index}] must be an object.")
+                    continue
+                for key in ("date", "number", "summary"):
+                    _required_string(revision.get(key), f"document.tracking.revision_history[{index}].{key}")
+
+        if not isinstance(csaf.get("product_tree"), dict):
+            errors.append("product_tree is required and must be an object.")
+        product_ids = cls._collect_product_ids(csaf)
+        if not product_ids:
+            errors.append("product_tree must define at least one product_id.")
+
+        vulnerabilities = csaf.get("vulnerabilities")
+        if not isinstance(vulnerabilities, list) or not vulnerabilities:
+            errors.append("vulnerabilities must contain at least one vulnerability.")
+            vulnerabilities = []
+
+        dl_vuln_ids = set()
+        english_document = not document.get("lang") or str(document.get("lang")).lower().startswith("en")
+        for index, vulnerability in enumerate(vulnerabilities):
+            prefix = f"vulnerabilities[{index}]"
+            if not isinstance(vulnerability, dict):
+                errors.append(f"{prefix} must be an object.")
+                continue
+            dl_vuln_id = vulnerability.get("dl_vuln_id")
+            if cls._is_nonempty_string(dl_vuln_id):
+                if dl_vuln_id in dl_vuln_ids:
+                    errors.append(f"{prefix}.dl_vuln_id must be unique.")
+                dl_vuln_ids.add(dl_vuln_id)
+
+            ids = vulnerability.get("ids")
+            has_valid_id = isinstance(ids, list) and any(
+                isinstance(item, dict)
+                and cls._is_nonempty_string(item.get("system_name"))
+                and cls._is_nonempty_string(item.get("text"))
+                for item in ids
+            )
+            if not cls._is_nonempty_string(vulnerability.get("cve")) and not has_valid_id:
+                errors.append(f"{prefix} must contain cve or at least one valid ids entry.")
+
+            notes = vulnerability.get("notes")
+            useful_notes = [
+                note for note in notes or []
+                if isinstance(note, dict)
+                and (
+                    (
+                        note.get("category") == "summary"
+                        and (
+                            note.get("title") == "Vulnerability Summary"
+                            if english_document else cls._is_nonempty_string(note.get("title"))
+                        )
+                    )
+                    or (
+                        note.get("category") == "description"
+                        and (
+                            note.get("title") == "CVE Description"
+                            if english_document else cls._is_nonempty_string(note.get("title"))
+                        )
+                    )
+                )
+                and cls._is_nonempty_string(note.get("text"))
+            ] if isinstance(notes, list) else []
+            if not useful_notes:
+                errors.append(
+                    f"{prefix}.notes must contain Vulnerability Summary/summary or "
+                    "CVE Description/description with non-empty text."
+                )
+
+            known_affected = cls._get_nested_value(vulnerability, ["product_status", "known_affected"], [])
+            if not isinstance(known_affected, list) or not known_affected:
+                errors.append(f"{prefix}.product_status.known_affected must contain at least one product_id.")
+            else:
+                for product_id in known_affected:
+                    if product_id not in product_ids:
+                        errors.append(f"{prefix}.product_status.known_affected references unknown product_id {product_id!r}.")
+
+        involvement = document.get("involvement")
+        if involvement is not None:
+            if not isinstance(involvement, dict):
+                errors.append("document.involvement must be an object.")
+            else:
+                entities = involvement.get("entities")
+                actions = involvement.get("actions")
+                entity_ids = set()
+                if not isinstance(entities, list) or not entities:
+                    errors.append("document.involvement.entities must contain at least one entity.")
+                    entities = []
+                for index, entity in enumerate(entities):
+                    entity_id = entity.get("entity_id") if isinstance(entity, dict) else None
+                    if not cls._is_nonempty_string(entity_id):
+                        errors.append(f"document.involvement.entities[{index}].entity_id is required.")
+                    elif entity_id in entity_ids:
+                        errors.append(f"document.involvement.entities[{index}].entity_id must be unique.")
+                    else:
+                        entity_ids.add(entity_id)
+
+                entity_group_ids = set()
+                for group in involvement.get("entity_groups", []):
+                    if isinstance(group, dict) and cls._is_nonempty_string(group.get("entity_group_id")):
+                        entity_group_ids.add(group["entity_group_id"])
+                valid_entity_refs = entity_ids | entity_group_ids
+
+                if not isinstance(actions, list) or not actions:
+                    errors.append("document.involvement.actions must contain at least one action.")
+                    actions = []
+                action_ids = set()
+                for index, action in enumerate(actions):
+                    prefix = f"document.involvement.actions[{index}]"
+                    if not isinstance(action, dict):
+                        errors.append(f"{prefix} must be an object.")
+                        continue
+                    for key in ("action_id", "category", "date", "status"):
+                        _required_string(action.get(key), f"{prefix}.{key}")
+                    action_id = action.get("action_id")
+                    if cls._is_nonempty_string(action_id):
+                        if action_id in action_ids:
+                            errors.append(f"{prefix}.action_id must be unique.")
+                        action_ids.add(action_id)
+                    acting_refs = action.get("acting_entity_refs")
+                    if not isinstance(acting_refs, list) or not acting_refs:
+                        errors.append(f"{prefix}.acting_entity_refs must contain at least one entity reference.")
+                        acting_refs = []
+                    receiving_refs = action.get("receiving_entity_refs", [])
+                    if action.get("category") in ("confirmation", "coordination", "dispute", "notification"):
+                        if not isinstance(receiving_refs, list) or not receiving_refs:
+                            errors.append(f"{prefix}.receiving_entity_refs is required for {action.get('category')} actions.")
+                    for entity_ref in list(acting_refs) + list(receiving_refs or []):
+                        if entity_ref not in valid_entity_refs:
+                            errors.append(f"{prefix} references unknown entity or entity group {entity_ref!r}.")
+                    for product_id in action.get("product_ids", []):
+                        if product_id not in product_ids:
+                            errors.append(f"{prefix}.product_ids references unknown product_id {product_id!r}.")
+                    for dl_vuln_id in action.get("dl_vuln_ids", []):
+                        if dl_vuln_id not in dl_vuln_ids:
+                            errors.append(f"{prefix}.dl_vuln_ids references unknown dl_vuln_id {dl_vuln_id!r}.")
+
+        if errors:
+            raise ValidationError({"csaf": errors})
 
     @classmethod
     def _extract_product_tree_fields(cls, csaf):
@@ -4705,16 +4932,16 @@ class CommVulReportAPIView(generics.GenericAPIView):
 
         _walk_branches(cls._get_nested_value(csaf, ["product_tree", "branches"], []))
 
-        if not (vendors and product_names and product_versions):
-            raise ValidationError(
-                {"csaf": ["At least one value for vendor, product_name, and product_version is required."]}
-            )
+        full_product_names = cls._get_nested_value(csaf, ["product_tree", "full_product_names"], [])
+        for product in full_product_names if isinstance(full_product_names, list) else []:
+            if isinstance(product, dict):
+                cls._append_unique(product_names, product.get("name"))
 
         has_multiple_vendors = len(vendors) > 1
         return {
-            "vendor_name": vendors[0],
-            "product_name": product_names[0],
-            "product_version": ",".join(product_versions),
+            "vendor_name": vendors[0] if vendors else "Unknown Vendor",
+            "product_name": product_names[0] if product_names else "Unknown Product",
+            "product_version": ",".join(product_versions) if product_versions else "unknown",
             "multiplevendors": has_multiple_vendors,
             "other_vendors": "\n".join(vendors[1:]) if has_multiple_vendors else "",
         }
@@ -4769,7 +4996,6 @@ class CommVulReportAPIView(generics.GenericAPIView):
         vulnerability = vulnerabilities[0] if vulnerabilities and isinstance(vulnerabilities[0], dict) else {}
         notes = vulnerability.get("notes") if isinstance(vulnerability.get("notes"), list) else []
         threats = vulnerability.get("threats") if isinstance(vulnerability.get("threats"), list) else []
-        involvements = vulnerability.get("involvements") if isinstance(vulnerability.get("involvements"), list) else []
         references = vulnerability.get("references") if isinstance(vulnerability.get("references"), list) else []
         metrics = vulnerability.get("metrics") if isinstance(vulnerability.get("metrics"), list) else []
         x_extensions = csaf.get("x_extensions") if isinstance(csaf, dict) else []
@@ -4777,38 +5003,69 @@ class CommVulReportAPIView(generics.GenericAPIView):
             x_extensions[0].get("content", {}) if x_extensions and isinstance(x_extensions[0], dict) else {}
         )
 
-        description_note = next((n for n in notes if isinstance(n, dict) and n.get("category") == "description"), {})
+        description_note = next(
+            (n for n in notes if isinstance(n, dict) and n.get("category") == "summary"),
+            next((n for n in notes if isinstance(n, dict) and n.get("category") == "description"), {}),
+        )
         discovery_note = next(
             (n for n in notes if isinstance(n, dict) and n.get("title") == "Vulnerability Discovery Method"), {}
         )
         if not discovery_note and len(notes) > 1:
             discovery_note = notes[1] if isinstance(notes[1], dict) else {}
 
-        contact_attempt_involvements = [
-            involvement
-            for involvement in involvements
-            if isinstance(involvement, dict) and involvement.get("status") == "contact_attempted"
+        involvement = cls._get_nested_value(csaf, ["document", "involvement"], {})
+        entities = involvement.get("entities", []) if isinstance(involvement, dict) else []
+        actions = involvement.get("actions", []) if isinstance(involvement, dict) else []
+        entity_groups = involvement.get("entity_groups", []) if isinstance(involvement, dict) else []
+        entity_categories = {
+            entity.get("entity_id"): entity.get("category")
+            for entity in entities
+            if isinstance(entity, dict) and entity.get("entity_id")
+        }
+        entity_group_members = {
+            group.get("entity_group_id"): group.get("entity_ids", [])
+            for group in entity_groups
+            if isinstance(group, dict) and group.get("entity_group_id")
+        }
+
+        def _has_entity_category(action, ref_field, category):
+            refs = action.get(ref_field, []) if isinstance(action, dict) else []
+            for entity_ref in refs:
+                if entity_categories.get(entity_ref) == category:
+                    return True
+                if any(
+                    entity_categories.get(member_id) == category
+                    for member_id in entity_group_members.get(entity_ref, [])
+                ):
+                    return True
+            return False
+
+        vendor_notifications = [
+            action for action in actions
+            if isinstance(action, dict)
+            and action.get("category") == "notification"
+            and _has_entity_category(action, "receiving_entity_refs", "vendor")
         ]
-        contact_attempt_involvement = contact_attempt_involvements[0] if contact_attempt_involvements else {}
-        if contact_attempt_involvements and any(not involvement.get("date") for involvement in contact_attempt_involvements):
-            raise ValidationError(
-                {"csaf": ["first_contact date is required when involvement status is contact_attempted."]}
-            )
-        no_contact_involvement = next(
+        contact_actions = [
+            action for action in vendor_notifications
+            if action.get("status") in ("attempted", "completed", "discontinued", "in_progress")
+            and _has_entity_category(action, "acting_entity_refs", "discoverer")
+        ]
+        contact_action = contact_actions[0] if contact_actions else {}
+        no_contact_action = next(
             (
-                involvement
-                for involvement in involvements
-                if isinstance(involvement, dict) and involvement.get("status") == "not_contacted"
+                action for action in vendor_notifications
+                if action.get("status") in ("deferred", "outstanding", "planned")
             ),
             {},
         )
-        disclosure_involvement = next(
+        disclosure_action = next(
             (
-                involvement
-                for involvement in involvements
-                if isinstance(involvement, dict)
-                and involvement.get("status") == "open"
-                and involvement.get("party") == "discoverer"
+                action for action in actions
+                if isinstance(action, dict)
+                and action.get("category") == "notification"
+                and action.get("status") in ("planned", "in_progress", "completed")
+                and _has_entity_category(action, "receiving_entity_refs", "public")
             ),
             {},
         )
@@ -4821,11 +5078,9 @@ class CommVulReportAPIView(generics.GenericAPIView):
             {},
         )
 
-        comm_attempt = bool(contact_attempt_involvement)
-        first_contact = cls._parse_date(
-            next((involvement.get("date") for involvement in contact_attempt_involvements if involvement.get("date")), "")
-        )
-        no_attempt_summary = (no_contact_involvement.get("summary") or "").strip()
+        comm_attempt = bool(contact_action)
+        first_contact = cls._parse_date(contact_action.get("date", ""))
+        no_attempt_summary = (no_contact_action.get("summary") or "").strip()
         why_no_attempt = ""
         please_explain = ""
         if not comm_attempt:
@@ -4837,8 +5092,11 @@ class CommVulReportAPIView(generics.GenericAPIView):
                 why_no_attempt = "3"
                 please_explain = no_attempt_summary
 
-        disclosure_plans = (disclosure_involvement.get("summary") or "").strip()
-        vul_disclose = bool(disclosure_plans)
+        disclosure_plans = (disclosure_action.get("summary") or "").strip()
+        disclosure_date = vulnerability.get("disclosure_date", "")
+        if not disclosure_plans and disclosure_date:
+            disclosure_plans = f"Planned disclosure date: {disclosure_date}"
+        vul_disclose = bool(disclosure_action or disclosure_date)
 
         public_references = [
             ref.get("url")
@@ -4875,7 +5133,7 @@ class CommVulReportAPIView(generics.GenericAPIView):
             "vul_exploit": exploit_threat.get("details", ""),
             "vul_impact": impact_threat.get("details", ""),
             "comm_attempt": cls._coerce_choice_bool(comm_attempt),
-            "vendor_communication": contact_attempt_involvement.get("summary", "") if comm_attempt else "",
+            "vendor_communication": contact_action.get("summary", "") if comm_attempt else "",
             "first_contact": first_contact if comm_attempt else "",
             "why_no_attempt": why_no_attempt,
             "please_explain": please_explain,
@@ -4906,17 +5164,15 @@ class CommVulReportAPIView(generics.GenericAPIView):
         form_data = request.POST
         try:
             if is_json_csaf:
-                submitted_csaf = request.data
+                submitted_csaf = self._normalize_csaf_payload(request.data)
+                self._validate_profile_9(submitted_csaf)
                 form_data = self._map_csaf_to_form_data(submitted_csaf)
             else:
                 multipart_csaf = request.data.get("csaf") if hasattr(request, "data") else None
             if multipart_csaf:
-                if isinstance(multipart_csaf, dict):
-                    csaf_json = multipart_csaf
-                else:
-                    csaf_json = json.loads(multipart_csaf)
-                submitted_csaf = csaf_json
-                form_data = self._map_csaf_to_form_data(csaf_json)
+                submitted_csaf = self._normalize_csaf_payload(multipart_csaf)
+                self._validate_profile_9(submitted_csaf)
+                form_data = self._map_csaf_to_form_data(submitted_csaf)
         except ValidationError as exc:
             return JsonResponse({"errors": exc.message_dict, "status": "error"}, status=400)
         except (exceptions.ParseError, TypeError, json.JSONDecodeError):

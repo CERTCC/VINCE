@@ -7,6 +7,34 @@ VINCE Coordination platform code
 ## Description
 VINCE Coordination platform
 
+Version 4.0.5 2026-11-30
+
+* modified DB views for metrics application (Internal-869)
+* support for CSAF 2.1 Profile-9 GH-Issue-24 #24
+* fixed login loop: session reads could go to the wrong database after /vuls/ traffic (Internal-847)
+
+Version 4.0.4 2026-11-18
+
+* dependabot update recommendation: `soupsieve` 2.9 to 4.0, `pyasn1` 0.6.4 to 0.6.5
+* fixed `VINCE_IGNORE_TRANSIENT_BOUNCES` so that, when enabled, transient bounces are recorded in the Bounce Manager without creating or updating a ticket (Internal-593)
+* modified DB views for metrics application (Internal-869)
+
+
+Version 4.0.3 2026-11-12
+
+* modified DB views for metrics application (Internal-869)
+
+
+Version 4.0.2 2026-11-09
+
+* added code to retry failed session reads to alleviate login loop (Internal-847)
+
+
+
+Version 4.0.1 2026-11-05
+
+* added two views to DB to support metrics application (Internal-869)
+
 
 Version 3.0.52 2026-10-29
 

@@ -29,5 +29,14 @@ venv*
 .claude
 .claudeignore
 
+# .DS_Store
+.DS_Store
+
 # references folder
 references/
+
+# Makefile
+Makefile
+
+# vscode
+.vscode/
