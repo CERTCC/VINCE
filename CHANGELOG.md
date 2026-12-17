@@ -7,11 +7,36 @@ VINCE Coordination platform code
 ## Description
 VINCE Coordination platform
 
+Version 4.0.8 2026-12-16
+
+* fixed vulnerability page in VINCE Track where the add/edit vulnerability dialog showed only a gray screen (Internal-870)
+* added publicdate to the case API, and a coordinator-only status_visibility field (shared / withheld / not_provided) to the case vendor API endpoints so a withheld vendor status can be told apart from Unknown (Internal-871)
+* case vendor API statement fields respect the vendor's sharing setting (Internal-871)
+* Fix for GHSA-f82f-3wwq-2hjq and CVE-2026-154393 IDOR issue with vendor_id verification
+* dependabot update recommendation: `Django` 5.2.17 to 5.2.20
+
+
+Version 4.0.7 2026-12-10
+
+* modified log line to secure API token information (Internal-847)
+* fixed login loop code to prevent login loop fix from causing a new login loop on VINCE Track (Internal-847)
+
+
+Version 4.0.6 2026-1203
+
+* modified DB views for metrics application (migration 0120) (Internal-869)
+* changed vulnerability report form so that product identifiers (purls) in generated CSAF are now URL-encoded, ensuring that vendor and product names with spaces or special characters validate
+* made saving and restoring a draft of the vulnerability report form more robust (multi-value fields, checkboxes, file fields skipped); the form script now uses older JavaScript syntax for wider browser support
+* added a developer self-test for the vulnerability report form that fills in every valid combination of answers and reports JavaScript errors
+* fixed a test broken by the login-loop fix (Internal-847) 
+
+
 Version 4.0.5 2026-11-30
 
 * modified DB views for metrics application (Internal-869)
 * support for CSAF 2.1 Profile-9 GH-Issue-24 #24
 * fixed login loop: session reads could go to the wrong database after /vuls/ traffic (Internal-847)
+
 
 Version 4.0.4 2026-11-18
 

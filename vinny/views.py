@@ -282,6 +282,25 @@ def _my_groups_for_case(user, case):
     return rv
 
 
+def _vendor_id_allowed(user, case, vendor_id):
+    """Validate a ``vendor_id`` taken from the URL.
+
+    A ``vendor_id`` names a specific ``CaseMember`` to act as. It is only
+    legitimate for a user who belongs to more than one vendor of a case to
+    choose between their own memberships (see ``multi_status.html``). It must
+    therefore identify one of *this* user's own vendor memberships *in this
+    case* -- never another vendor's membership, and never a membership in a
+    different case.
+
+    Returns ``True`` when no ``vendor_id`` is supplied (the caller then falls
+    back to the user's single membership for the case). This mirrors the check
+    enforced by ``GetStatementView`` (CVE-2026-18744).
+    """
+    if not vendor_id:
+        return True
+    return _my_groups_for_case(user, case).filter(id=vendor_id).exists()
+
+
 def _my_group_id_for_case(user, case):
     my_groups = user.groups.exclude(groupcontact__isnull=True)
     casemembers = CaseMember.objects.filter(case=case, group__in=my_groups)
@@ -3156,7 +3175,10 @@ def update_status(member, request, vulid=None, affected=[], unknown=[], unaffect
 
     if affected:
         for vul in affected:
-            cv = CaseVulnerability.objects.filter(id=int(vul)).first()
+            cv = CaseVulnerability.objects.filter(id=int(vul), case=member.case).first()
+            if not cv:
+                # Ignore vulnerability ids that are not part of this member's case.
+                continue
             old_status = CaseMemberStatus.objects.filter(member=member, vulnerability=cv).first()
             if old_status:
                 if old_status.status != 1:
@@ -3168,7 +3190,10 @@ def update_status(member, request, vulid=None, affected=[], unknown=[], unaffect
             )
     if unknown:
         for vul in unknown:
-            cv = CaseVulnerability.objects.filter(id=int(vul)).first()
+            cv = CaseVulnerability.objects.filter(id=int(vul), case=member.case).first()
+            if not cv:
+                # Ignore vulnerability ids that are not part of this member's case.
+                continue
             old_status = CaseMemberStatus.objects.filter(member=member, vulnerability=cv).first()
             if old_status:
                 if old_status.status != 3:
@@ -3180,7 +3205,10 @@ def update_status(member, request, vulid=None, affected=[], unknown=[], unaffect
             )
     if unaffected:
         for vul in unaffected:
-            cv = CaseVulnerability.objects.filter(id=int(vul)).first()
+            cv = CaseVulnerability.objects.filter(id=int(vul), case=member.case).first()
+            if not cv:
+                # Ignore vulnerability ids that are not part of this member's case.
+                continue
             old_status = CaseMemberStatus.objects.filter(member=member, vulnerability=cv).first()
             if old_status:
                 if old_status.status != 2:
@@ -3295,6 +3323,7 @@ class ViewStatusView(LoginRequiredMixin, TokenMixin, UserPassesTestMixin, FormVi
         return self.request.user.is_superuser or (
             _is_my_case(self.request.user, self.kwargs["pk"])
             and _my_group_for_case(self.request.user, case)
+            and _vendor_id_allowed(self.request.user, case, self.kwargs.get("vendor_id"))
             and PendingTestMixin.test_func(self)
         )
 
@@ -3315,7 +3344,7 @@ class ViewStatusView(LoginRequiredMixin, TokenMixin, UserPassesTestMixin, FormVi
         logger.debug(f"{self.__class__.__name__} post: {self.request.POST}")
         case = get_object_or_404(Case, id=self.kwargs["pk"])
         if self.kwargs.get("vendor_id"):
-            member = CaseMember.objects.filter(id=self.kwargs.get("vendor_id")).first()
+            member = CaseMember.objects.filter(id=self.kwargs.get("vendor_id"), case=case).first()
         else:
             group = _my_group_for_case(self.request.user, case)
             member = CaseMember.objects.filter(case=case, group__name=group).first()
@@ -3439,7 +3468,7 @@ class ViewStatusView(LoginRequiredMixin, TokenMixin, UserPassesTestMixin, FormVi
         context["casepage"] = 1
         context["vuls"] = CaseVulnerability.objects.filter(case=case)
         if self.kwargs.get("vendor_id"):
-            member = CaseMember.objects.filter(id=self.kwargs.get("vendor_id")).first()
+            member = CaseMember.objects.filter(id=self.kwargs.get("vendor_id"), case=case).first()
             context["action"] = reverse("vinny:status", args=[case.id, self.kwargs.get("vendor_id")])
             context["vendor_id"] = self.kwargs.get("vendor_id")
         else:
@@ -3494,7 +3523,11 @@ class AddStatement(LoginRequiredMixin, TokenMixin, UserPassesTestMixin, FormView
 
     def test_func(self):
         vul = get_object_or_404(CaseVulnerability, id=self.kwargs["pk"])
-        return _is_my_case(self.request.user, vul.case.id) and PendingTestMixin.test_func(self)
+        return (
+            _is_my_case(self.request.user, vul.case.id)
+            and _vendor_id_allowed(self.request.user, vul.case, self.kwargs.get("vendor_id"))
+            and PendingTestMixin.test_func(self)
+        )
 
     def form_valid(self, form):
         vul = get_object_or_404(CaseVulnerability, id=self.kwargs["pk"])
@@ -3552,7 +3585,7 @@ class AddStatement(LoginRequiredMixin, TokenMixin, UserPassesTestMixin, FormView
         context["unread_msg_count"] = 0
         vul = get_object_or_404(CaseVulnerability, id=self.kwargs["pk"])
         if self.kwargs.get("vendor_id"):
-            member = CaseMember.objects.filter(id=self.kwargs.get("vendor_id")).first()
+            member = CaseMember.objects.filter(id=self.kwargs.get("vendor_id"), case=vul.case).first()
             context["action"] = reverse("vinny:providestmt", args=[vul.id, self.kwargs.get("vendor_id")])
         else:
             group = _my_group_for_case(self.request.user, vul.case)

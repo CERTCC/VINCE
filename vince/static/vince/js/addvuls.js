@@ -132,7 +132,14 @@ $(document).ready(function() {
 	$('body').prepend('<div class="reveal large" id="largemodal" ' +
 			  'data-reveal data-close-on-click="false"></div>');
     }
-    let _ = new Foundation.Reveal($('#largemodal'));
+    /* Only create the Reveal if $(document).foundation() hasn't already done so
+       (it has when the template declares #largemodal with data-reveal, as vul.html
+       does). A second Reveal moves the dialog into a new overlay, but
+       .foundation('open') still drives the first instance, so only its now-empty
+       overlay appears: a gray screen with no dialog. */
+    if (!$('#largemodal').data('zfPlugin')) {
+	new Foundation.Reveal($('#largemodal'));
+    }
     var modal = $("#largemodal");
     
     var vul_tags = [];

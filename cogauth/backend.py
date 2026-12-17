@@ -409,7 +409,7 @@ class HashedTokenAuthentication(TokenAuthentication):
         try:
             token = model.objects.select_related("user").get(key=hashed_key)
         except model.DoesNotExist:
-            logger.warn(f"Failed API auth for token that does not exist {key} from IP {ip}")
+            logger.warn(f"Failed API auth for token that does not exist (starts {key[:4]!r}) from IP {ip}")
             raise exceptions.AuthenticationFailed(_("Invalid token."))
         except Exception as e:
             logger.warn(f"Failed API auth for token Error {e} from IP {ip}")
