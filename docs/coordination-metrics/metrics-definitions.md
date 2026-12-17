@@ -1,6 +1,6 @@
 # Coordination-lifecycle metrics — definitions & source mapping
 
-Status: **draft**. On prod: 0116 (2026-11-05), 0117 (teams, vendor view; 2026-11-12), 0118 (triage assignment; VINCE 4.0.4). 0119 (open items) on `devtest`.
+Status: **draft**. On prod: 0116 (2026-11-05), 0117 (teams, vendor view; 2026-11-12), 0118 (triage assignment; VINCE 4.0.4), 0119 (open items; VINCE 4.0.5). 0120 (first assignment, team transfers) on `devtest`.
 
 **METRON** is the external metrics sidecar application that consumes this
 contract. Name provisional — expands as *Metrics and Evaluation for Triage,
@@ -11,7 +11,8 @@ reads three database views (created by migration
 `vince/migrations/0116_reporting_case_milestones_view.py`; team columns and
 the vendor view added by `0117_reporting_vendor_milestones_and_teams.py`;
 ticket assignment added by `0118_reporting_triage_assignment.py`; the open-items
-view added by `0119_reporting_open_items.py`) and computes
+view added by `0119_reporting_open_items.py`; first assignment and team
+transfers added by `0120_reporting_triage_first_assigned.py`) and computes
 durations from their columns. METRON depends **only** on these views' column
 names and meanings — not on VINCE's internal tables. When VINCE's schema
 changes, update the views (and this doc); METRON's contract stays stable.
@@ -27,7 +28,10 @@ lifecycle spine lives) and replicate to the read replica METRON reads.
   incoming reports in general," with the disposition (accept/decline/forward)
   available so triage time can be sliced by outcome.
 - **`reporting_case_milestones`** — one row **per `VulnerabilityCase`**: the
-  post-acceptance lifecycle (vendor notification → vul note → publish → close).
+  post-acceptance milestones (vendor notification, vul note, publication,
+  close). Not every case is meant to reach every milestone: many cases
+  rightly close without a vul note, so a missing `vulnote_*` date is not by
+  itself a failure.
   Only accepted reports become cases, so this view is inherently accepted-only;
   the triage view above is where declined reports are measured.
 - **`reporting_case_vendor_milestones`** — one row **per vendor per case**
@@ -59,6 +63,12 @@ Legend: **dedicated** = a real timestamp column, subtract directly.
 | `submission_type` | email/web/api/manual | dedicated | `vince_caserequest.submission_type` |
 | `team_id` / `team_name` | Team the report belongs to (0117) | dedicated | the CR ticket's queue's team: `vince_ticket.queue_id` → `vince_ticketqueue.team_id` → `auth_group.name`; NULL if the queue has no team |
 | `assigned_to_active_user` | The CR ticket is assigned to an active user (0118) | dedicated | `vince_ticket.assigned_to_id` → `auth_user.is_active`; FALSE if unassigned or assigned to a deactivated account. No user identity is exposed |
+| `first_assigned` | The CR was first assigned to a coordinator (0120) | **derived** | earliest follow-up on the CR ticket titled `Assigned to …` / `Auto Assigned to …` (`vince/ticket_update.py`), or its `Ticket Opened` follow-up if that has a user (a coordinator entered the request and was assigned it at creation). NULL if never assigned. Excludes the closer becoming owner when an unassigned ticket is closed. See caveats |
+| `team_transfers` | How many times the CR was moved to another team (0120) | **derived** | count of follow-ups titled `Ticket re-assigned to team …` (`AssignTicketNewTeam`); 0 if never moved. See caveats |
+| `first_team_transfer` | First move to another team (0120) | **derived** | earliest of those follow-ups |
+| `last_team_transfer` | Last move to another team (0120) | **derived** | latest of those follow-ups |
+| `last_team_transfer_before_case` | The CR reached the team that opened its case (0120) | **derived** | latest of those follow-ups at or before the case (`case_id`'s) was created; NULL if no case, or no move before it |
+| `first_assigned_after_transfer` | Someone on the receiving team took the CR (0120) | **derived** | earliest assignment (as for `first_assigned`) after `last_team_transfer_before_case`, or after `last_team_transfer` if there is no case; NULL if never moved or nobody was assigned after the move |
 
 ### `reporting_case_milestones` (accepted → case)
 
@@ -75,7 +85,7 @@ Legend: **dedicated** = a real timestamp column, subtract directly.
 | `vulnote_shared` | Vul note shared with vendors | dedicated | `vince_vulnote.date_shared` |
 | `vulnote_published` | Vul note published | dedicated | `vince_vulnote.date_published` |
 | `case_closed` | Case set Inactive | **derived** | latest `vince_action.date` of a `vince_caseaction` with `action_type=1` and either `new_status=2` (rows written after the coordination-metrics change) or, for older rows, a `title` matching `% changed status of case from % to Inactive`; NULL unless `case_status=2` (a reopened case is not closed) — see caveats |
-| `public_target` | Planned public/disclosure date | dedicated | `vince_vulnerabilitycase.due_date` ("Estimated Public Date") |
+| `public_target` | Planned public/disclosure date | dedicated | `vince_vulnerabilitycase.due_date` ("Estimated Public Date"). The **current** value only: VINCE keeps no history of it (editing the case logs just "Edited Case Details"), so embargo extensions can't be seen and an extended case published by its new date reads as on time |
 | `public_date` | Recorded public date | dedicated | `vince_vulnerabilitycase.publicdate` |
 | `team_id` / `team_name` | Team that owns the case (0117) | dedicated | `vince_vulnerabilitycase.team_owner_id` → `auth_group.name`; NULL if unset |
 
@@ -121,6 +131,8 @@ All are `end - start` over the columns above; null when either endpoint is null.
 
 From `reporting_caserequest_triage` (all incoming reports):
 
+- **Received → assigned** (0120; "time to assignment", the coordinators'
+  sense of triage): `date_submitted → first_assigned`
 - **Triage duration** (submitted → disposition), for every report regardless of
   outcome: `date_submitted → triage_completed`. Slice by `close_reason_label` /
   `became_case` to compare accepted vs declined vs forwarded, and by
@@ -130,10 +142,20 @@ From `reporting_caserequest_triage` (all incoming reports):
 From `reporting_case_milestones` (accepted reports):
 
 - **Received → case opened** (triage-to-accept): `date_submitted → case_created`
+- **Assigned → case opened**, reports NOT moved to another team (0120):
+  `first_assigned → case_created`, for requests first assigned before their
+  case was opened (shown alongside received → case opened while
+  coordinators decide which to keep)
+- **Reached the owning team → case opened**, reports moved to another team
+  (0120): `last_team_transfer_before_case → case_created`; and within it,
+  reached the team → assigned (`first_assigned_after_transfer`)
+- **Moved vs not moved** (0120): how many reports, and cases opened from
+  reports, came to their team by a transfer (`team_transfers > 0`, or
+  `last_team_transfer_before_case` set for cases)
 - **Case opened → first vendor notified**: `case_created → first_vendor_notified`
 - **Case opened → vul note drafted**: `case_created → vulnote_drafted`
 - **Drafted → published**: `vulnote_drafted → vulnote_published`
-- **End-to-end**: `date_submitted → vulnote_published`
+- **End-to-end**: `date_submitted → vulnote_published` (only cases that have a vul note)
 - **Disclosure adherence** (target-vs-actual, not elapsed): `public_date − public_target` (negative = early, positive = slipped)
 
 From `reporting_case_vendor_milestones` (per vendor; each also available per
@@ -328,6 +350,37 @@ These are the non-obvious bits; re-verify if VINCE models change.
   every ticket type in the team's queues), and "In progress" (6) tickets are
   never on the page even when nobody owns them (on prod in 2026-11 several had
   sat that way for months; METRON shows them separately).
+- `first_assigned` (0120) is reconstructed from follow-up **titles**, as no
+  field records assignment times. `ticket_update.update_ticket` titles an
+  assignment `Assigned to <user>` / `Auto Assigned to <user>` (plus
+  ` and <status>` if the status changed in the same step); a coordinator who
+  enters a CR by hand (`CreateCaseRequestForm`) is assigned it at creation
+  and the `Ticket Opened` follow-up carries them as user (web-form CRs have
+  none). Deliberately NOT counted: closing an UNASSIGNED ticket makes the
+  closer its owner (an `Owner` TicketChange on a follow-up titled just
+  `Closed` / `Resolved`), a side effect of closing rather than someone taking
+  the report. Opening a case from a CR closes it without assigning it, so a
+  CR nobody took before its case has no assignment to measure from. On prod
+  (checked 2026-12-01): of 3576 cases opened from CRs since 2020-06-01, 2132
+  had an assignment first, falling from 89% of 2021's cases to 50% of 2026's.
+  Of the 1444 without, 464 had been moved to another team ("Ticket
+  re-assigned to team ..."), which CLEARS the owner and reopens the CR in the
+  new team's queue; the rest were opened as cases straight from the
+  unassigned CR. Only 68 had an `Owner` change at all (closing while
+  unassigned), so no assignment path is being missed. Assignments made
+  without a follow-up are not seen. Unassigning later doesn't clear the value. If those titles' wording
+  ever changes, this column must change with it.
+- The team-transfer columns (0120) count only **"Move to another team"**
+  (`AssignTicketNewTeam`, `vince/views.py`), which logs `Ticket re-assigned
+  to team <team>` (and, if a reason is given, a `Transfer reason`
+  follow-up). For a CR it moves the ticket to the new team's queue, sets it
+  Open and **clears its owner**, so the receiving team starts from an
+  unassigned report, and `first_assigned` may be the PREVIOUS team's
+  assignment (hence `first_assigned_after_transfer`). Changing the queue on
+  the **Edit Ticket** page (`EditTicketView`) logs nothing at all, so a
+  report moved that way looks never transferred; across teams that needs
+  write access to the other team's queue, so it is probably rare, but it
+  can't be measured.
 - `team_id` on the triage view comes from the CR ticket's **queue**, i.e.
   the queue the report is in now; moving a ticket to another team's queue
   moves the report to that team.
