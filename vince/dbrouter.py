@@ -60,12 +60,67 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
 
+# URL namespace (app) -> database holding that app's sessions/auth tables.
+# Apps not listed (e.g. "vince" = Track) use the server's 'default' database.
+_APP_DB = {
+    "vinny": "vincecomm",
+    "cogauth": "vincecomm",
+    "vincepub": "vincepub",
+}
+
+
+def _request_app(request):
+    """URL namespace the request resolves to (e.g. "vinny"), or None. Never raises.
+    Resolved the same way as MultipleDomainMiddleware."""
+    try:
+        from django.urls import resolve
+        return resolve(request.path_info).view_name.split(":")[0]
+    except Exception:
+        return None
+
+
+def _redirected_to_other_domain(app_name):
+    """True if MultipleDomainMiddleware will redirect this request to another
+    domain (mirrors its logic). Such a request carries THIS server's session
+    cookie, so its session must be read from this server's own database."""
+    try:
+        from django.conf import settings
+        if getattr(settings, "LOCALSTACK", None):
+            return False
+        url_config = getattr(settings, "MULTIURL_CONFIG", None)
+        if not url_config or app_name not in url_config:
+            return False
+        if app_name == getattr(settings, "VINCE_NAMESPACE", None):
+            return False
+        return url_config[app_name] != url_config.get(settings.VINCE_NAMESPACE)
+    except Exception:
+        return False
+
+
+def _db_for_request(request):
+    """Database for this request's non-app models (sessions, auth, ...), or None
+    for the server's 'default'.
+
+    Chosen from the app the URL resolves to, NOT from substrings of the path.
+    This used to be `"comm" in request.path` -> vincecomm. On Track, a click on
+    a Comm link (e.g. "View in VinceComm" -> /vince/comm/...) is served by the
+    Track server, with the Track session cookie, and is only redirected to the
+    Comm domain. Reading that session in vincecomm found nothing, so Django
+    deleted the Track session cookie on the redirect: the user was logged out of
+    Track. Requests that are about to be redirected away now use 'default'.
+    """
+    app_name = _request_app(request)
+    db = _APP_DB.get(app_name)
+    if db is None or _redirected_to_other_domain(app_name):
+        return None
+    return db
+
+
 def _set_request_db(request):
     """Pick the database for this request's non-app models (sessions, auth, ...)."""
-    if "comm" in request.path:
-        request_cfg.cfg = "vincecomm"
-    elif 'vuls' in request.path:
-        request_cfg.cfg = "vincepub"
+    db = _db_for_request(request)
+    if db:
+        request_cfg.cfg = db
     elif hasattr(request_cfg, 'cfg'):
         del request_cfg.cfg
 

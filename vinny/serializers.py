@@ -46,10 +46,41 @@ import datetime
 from django.conf import settings
 import logging
 from django.urls import reverse
+from vinny.permissions import is_in_group_vincetrack
 
 logger = logging.getLogger(__name__)
 
 logger.setLevel(logging.DEBUG)
+
+# Values of "status_visibility" (shown to coordinators only):
+#   shared       - the vendor shares its status; "status" is the real status
+#   withheld     - the vendor gave a status but chose not to share it;
+#                  "status" stays "Unknown" and the real status is not revealed
+#   not_provided - the vendor has not given a status
+STATUS_SHARED = "shared"
+STATUS_WITHHELD = "withheld"
+STATUS_NOT_PROVIDED = "not_provided"
+
+
+def _requester_is_coordinator(serializer):
+    request = serializer.context.get("request")
+    user = getattr(request, "user", None)
+    return bool(user and user.is_authenticated and is_in_group_vincetrack(user))
+
+
+def _requester_can_see_statement(serializer, member):
+    """A vendor's statement, references and addendum are visible to everyone on
+    the case only if the vendor shares them. Coordinators and the vendor's own
+    users can always see them (same rule as the VinceComm statement view)."""
+    if member.share_status():
+        return True
+    request = serializer.context.get("request")
+    user = getattr(request, "user", None)
+    if not (user and user.is_authenticated):
+        return False
+    if is_in_group_vincetrack(user):
+        return True
+    return user.groups.filter(id=member.group_id).exists()
 
 
 class VendorInfoSerializer(serializers.ModelSerializer):
@@ -78,7 +109,7 @@ class CaseSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Case
-        fields = ("vuid", "created", "status", "summary", "title", "due_date", "modified", "pk")
+        fields = ("vuid", "created", "status", "summary", "title", "due_date", "publicdate", "modified", "pk")
 
     def get_status(self, obj):
         return obj.get_status_display()
@@ -152,10 +183,20 @@ class VendorStatusSerializer(serializers.ModelSerializer):
     statement_date = serializers.DateTimeField(source="date_added")
     statement = serializers.SerializerMethodField()
     references = serializers.SerializerMethodField()
+    status_visibility = serializers.SerializerMethodField()
 
     class Meta:
         model = CaseMemberStatus
-        fields = ["vulnerability", "vendor", "status", "statement", "references", "statement_date"]
+        fields = ["vulnerability", "vendor", "status", "status_visibility", "statement", "references", "statement_date"]
+
+    def to_representation(self, obj):
+        ret = super().to_representation(obj)
+        if not _requester_is_coordinator(self):
+            ret.pop("status_visibility", None)
+        return ret
+
+    def get_status_visibility(self, obj):
+        return STATUS_SHARED if obj.member.share_status() else STATUS_WITHHELD
 
     def get_status(self, obj):
         if obj.member.share_status():
@@ -208,20 +249,47 @@ class VendorSerializer(serializers.ModelSerializer):
     cert_addendum = serializers.SerializerMethodField()
     date_added = serializers.SerializerMethodField()
     statement_date = serializers.SerializerMethodField()
+    status_visibility = serializers.SerializerMethodField()
 
     class Meta:
         model = CaseMember
-        fields = ["vendor", "status", "statement", "references", "date_added", "cert_addendum", "statement_date"]
+        fields = [
+            "vendor",
+            "status",
+            "status_visibility",
+            "statement",
+            "references",
+            "date_added",
+            "cert_addendum",
+            "statement_date",
+        ]
+
+    def to_representation(self, obj):
+        ret = super().to_representation(obj)
+        if not _requester_is_coordinator(self):
+            ret.pop("status_visibility", None)
+        return ret
+
+    def get_status_visibility(self, obj):
+        if not CaseMemberStatus.objects.filter(member=obj).exists():
+            return STATUS_NOT_PROVIDED
+        return STATUS_SHARED if obj.share_status() else STATUS_WITHHELD
 
     def get_date_added(self, obj):
         return obj.added
 
+    # When the requester may not see the statement, these return None, the same
+    # as when there is no statement, so a hidden statement's existence isn't revealed.
     def get_statement(self, obj):
+        if not _requester_can_see_statement(self, obj):
+            return None
         stmt = obj.get_statement()
         if stmt:
             return stmt[0].statement
 
     def get_statement_date(self, obj):
+        if not _requester_can_see_statement(self, obj):
+            return None
         stmt = obj.get_statement()
         if stmt:
             return stmt[0].date_modified
@@ -229,11 +297,15 @@ class VendorSerializer(serializers.ModelSerializer):
             return None
 
     def get_references(self, obj):
+        if not _requester_can_see_statement(self, obj):
+            return None
         stmt = obj.get_statement()
         if stmt:
             return stmt[0].references
 
     def get_cert_addendum(self, obj):
+        if not _requester_can_see_statement(self, obj):
+            return None
         stmt = CaseStatement.objects.filter(member=obj).first()
         if stmt:
             return stmt.addendum
