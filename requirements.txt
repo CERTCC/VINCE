@@ -77,7 +77,7 @@ setuptools>=65.0.0,<81
 simplejson==3.18.0
 six==1.16.0
 soupsieve==4.0
-sqlparse==0.6.0
+sqlparse==0.6.1
 typing-extensions>=4.9.0
 urllib3==2.8.0
 vine==5.0.0
